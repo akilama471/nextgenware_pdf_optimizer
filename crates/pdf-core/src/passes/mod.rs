@@ -4,12 +4,14 @@ pub mod color_mode;
 pub mod compress;
 pub mod image_util;
 pub mod ink_saver;
+pub mod nup;
 pub mod page_layout;
 pub mod page_ops;
 
 pub use color_mode::ColorTransformPass;
 pub use compress::CompressionPass;
 pub use ink_saver::InkReductionPass;
+pub use nup::NUpPass;
 pub use page_layout::PageLayoutPass;
 pub use page_ops::PageSelectionPass;
 

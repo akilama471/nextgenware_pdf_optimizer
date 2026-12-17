@@ -104,13 +104,14 @@ impl OptimizationPipeline {
     #[must_use]
     pub fn standard() -> Self {
         use crate::passes::{
-            ColorTransformPass, CompressionPass, InkReductionPass, PageLayoutPass,
+            ColorTransformPass, CompressionPass, InkReductionPass, NUpPass, PageLayoutPass,
             PageSelectionPass,
         };
 
         let mut pipeline = Self::empty();
         pipeline.add_pass(PageSelectionPass);
         pipeline.add_pass(PageLayoutPass);
+        pipeline.add_pass(NUpPass);
         pipeline.add_pass(ColorTransformPass);
         pipeline.add_pass(InkReductionPass);
         pipeline.add_pass(CompressionPass);

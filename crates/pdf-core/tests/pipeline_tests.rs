@@ -6,8 +6,8 @@ use std::sync::atomic::AtomicBool;
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 use pdf_core::{
-    ColorMode, CompressionPreset, HayroRenderer, OptimizationConfig, OptimizationPipeline,
-    PageOrientation, PageSizePreset, PdfDocument,
+    ColorMode, CompressionPreset, HayroRenderer, InkTarget, OptimizationConfig, OptimizationPipeline,
+    PageOrientation, PageSizePreset, PagesPerSheet, PdfDocument,
 };
 
 /// Builds a synthetic 3-page color PDF with vector graphics and an embedded RGB image.
@@ -277,4 +277,64 @@ fn page_size_and_orientation_updates_mediabox_and_renders() {
     let renderer = HayroRenderer::new(Arc::from(saved)).unwrap();
     let rendered = renderer.render_page_fit(1, 200).unwrap();
     assert!(rendered.width > rendered.height, "expected landscape rendered image");
+}
+
+#[test]
+fn ink_reduction_images_only_preserves_vector_black() {
+    let bytes = build_test_pdf_bytes();
+    let mut pdf = PdfDocument::from_bytes(bytes).unwrap();
+
+    let config = OptimizationConfig {
+        black_ink_reduction_percent: 40,
+        ink_target: InkTarget::ImagesOnly,
+        compression: CompressionPreset::None,
+        ..Default::default()
+    };
+
+    let cancel = AtomicBool::new(false).into();
+    OptimizationPipeline::standard()
+        .run(pdf.inner_mut(), &config, &cancel, |_| {})
+        .unwrap();
+
+    // Vector RG stroke (0, 0, 0) must remain 0.0 when InkTarget::ImagesOnly
+    let first_page_id = pdf.inner().get_pages()[&1];
+    let raw_content = pdf.inner().get_page_content(first_page_id);
+    let decoded = Content::decode(&raw_content).unwrap();
+    let stroke_rgb: Vec<f32> = decoded
+        .operations
+        .iter()
+        .find(|op| op.operator == "RG")
+        .unwrap()
+        .operands
+        .iter()
+        .map(|o| o.as_float().unwrap())
+        .collect();
+    assert_eq!(stroke_rgb, vec![0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn nup_imposition_combines_pages_and_renders() {
+    let bytes = build_test_pdf_bytes(); // 3 pages
+    let mut pdf = PdfDocument::from_bytes(bytes).unwrap();
+
+    let config = OptimizationConfig {
+        pages_per_sheet: PagesPerSheet::Two,
+        compression: CompressionPreset::Starter,
+        ..Default::default()
+    };
+
+    let cancel = AtomicBool::new(false).into();
+    OptimizationPipeline::standard()
+        .run(pdf.inner_mut(), &config, &cancel, |_| {})
+        .unwrap();
+
+    // 3 pages at 2-up => 2 output sheets
+    assert_eq!(pdf.page_count(), 2);
+
+    let mut saved = Vec::new();
+    pdf.inner_mut().save_to(&mut saved).unwrap();
+    let renderer = HayroRenderer::new(Arc::from(saved)).unwrap();
+    assert_eq!(renderer.page_count(), 2);
+    let rendered = renderer.render_page_fit(1, 200).unwrap();
+    assert!(rendered.width > 0 && rendered.height > 0);
 }

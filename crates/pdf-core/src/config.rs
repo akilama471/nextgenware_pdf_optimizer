@@ -46,6 +46,40 @@ pub enum PageOrientation {
     Landscape,
 }
 
+/// Number of source pages arranged onto a single output sheet (N-up imposition).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PagesPerSheet {
+    /// Normal 1 page per sheet.
+    #[default]
+    One,
+    /// Arrange 2 pages per sheet.
+    Two,
+    /// Arrange 4 pages per sheet (2x2 grid).
+    Four,
+}
+
+impl PagesPerSheet {
+    /// Returns the numeric count of pages per sheet.
+    #[must_use]
+    pub const fn count(self) -> usize {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+            Self::Four => 4,
+        }
+    }
+}
+
+/// Target elements for black ink reduction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InkTarget {
+    /// Reduce ink on both vector text/graphics and embedded raster images.
+    #[default]
+    All,
+    /// Reduce ink only on embedded raster images, keeping vector text crisp.
+    ImagesOnly,
+}
+
 /// Target color conversion mode for PDF pages and embedded images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorMode {
@@ -142,10 +176,14 @@ pub struct OptimizationConfig {
     pub page_size: PageSizePreset,
     /// Target page orientation.
     pub page_orientation: PageOrientation,
+    /// Number of pages arranged per output sheet (1, 2, or 4).
+    pub pages_per_sheet: PagesPerSheet,
     /// Color conversion mode.
     pub color_mode: ColorMode,
     /// Black ink reduction percentage (`0..=70`). `0` disables ink reduction.
     pub black_ink_reduction_percent: u8,
+    /// Which elements black ink reduction targets.
+    pub ink_target: InkTarget,
     /// Compression preset.
     pub compression: CompressionPreset,
 }
@@ -156,8 +194,10 @@ impl Default for OptimizationConfig {
             page_order: None,
             page_size: PageSizePreset::Original,
             page_orientation: PageOrientation::Original,
+            pages_per_sheet: PagesPerSheet::One,
             color_mode: ColorMode::Original,
             black_ink_reduction_percent: 0,
+            ink_target: InkTarget::All,
             compression: CompressionPreset::Starter,
         }
     }
