@@ -64,7 +64,7 @@ impl HayroRenderer {
 
         let (pw, ph) = page.render_dimensions();
         let longest = pw.max(ph).max(1.0);
-        let scale = (max_edge_px as f32 / longest).clamp(0.05, 4.0);
+        let scale = (max_edge_px as f32 / longest).clamp(0.05, 6.0);
 
         let cache = RenderCache::new();
         let render_settings = RenderSettings::default();
