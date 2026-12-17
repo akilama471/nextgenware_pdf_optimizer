@@ -1,7 +1,8 @@
 //! Right sidebar with color mode, ink saver, and compression controls.
 
 use egui::{ComboBox, Panel, RichText, ScrollArea, Slider, Ui};
-use pdf_core::{ColorMode, CompressionOptions, CompressionPreset};
+use egui_phosphor::regular as icons;
+use pdf_core::{ColorMode, CompressionOptions, CompressionPreset, PageOrientation, PageSizePreset};
 
 use crate::app::{CompressionPresetChoice, PdfOptimizerApp};
 use crate::theme::ThemePalette;
@@ -17,20 +18,47 @@ pub fn show_sidebar(ui: &mut Ui, app: &mut PdfOptimizerApp, palette: &ThemePalet
                 ui.heading("Optimization Settings");
                 ui.add_space(6.0);
 
+                show_page_layout_section(ui, app, palette);
+                ui.add_space(8.0);
                 show_color_section(ui, app, palette);
                 ui.add_space(8.0);
                 show_ink_saver_section(ui, app, palette);
                 ui.add_space(8.0);
                 show_compression_section(ui, app, palette);
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
-                if app.has_document()
-                    && ui
-                        .button("🔍 Preview Selected Page")
-                        .on_hover_text("Inspect Color Mode & Ink Saver before exporting")
-                        .clicked()
+                let can_export =
+                    app.has_document() && !app.is_optimizing() && app.kept_page_count() > 0;
+
+                if ui
+                    .add_enabled(
+                        can_export,
+                        egui::Button::new(
+                            RichText::new(format!("{}  Save Optimized PDF", icons::FLOPPY_DISK))
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(palette.accent)
+                        .min_size(egui::vec2(ui.available_width(), 36.0)),
+                    )
+                    .clicked()
                 {
-                    app.open_preview_for_active_page();
+                    app.pick_and_export_file();
+                }
+
+                ui.add_space(6.0);
+
+                if ui
+                    .add_enabled(
+                        can_export,
+                        egui::Button::new(
+                            RichText::new(format!("{}  Direct Print", icons::PRINTER)).strong(),
+                        )
+                        .min_size(egui::vec2(ui.available_width(), 32.0)),
+                    )
+                    .clicked()
+                {
+                    app.print_optimized_pdf();
                 }
             });
         });
@@ -49,8 +77,52 @@ fn section_card(ui: &mut Ui, palette: &ThemePalette, title: &str, body: impl FnO
         });
 }
 
+fn show_page_layout_section(ui: &mut Ui, app: &mut PdfOptimizerApp, palette: &ThemePalette) {
+    let title = format!("{}  Page Size & Orientation", icons::FRAME_CORNERS);
+    section_card(ui, palette, &title, |ui| {
+        let size_label = |s: PageSizePreset| -> &'static str {
+            match s {
+                PageSizePreset::Original => "Original",
+                PageSizePreset::A4 => "A4 (210 x 297 mm)",
+                PageSizePreset::Letter => "Letter (8.5 x 11 in)",
+                PageSizePreset::Legal => "Legal (8.5 x 14 in)",
+                PageSizePreset::A3 => "A3 (297 x 420 mm)",
+                PageSizePreset::A5 => "A5 (148 x 210 mm)",
+            }
+        };
+
+        ComboBox::from_label("Page Size")
+            .selected_text(size_label(app.page_size))
+            .show_ui(ui, |ui| {
+                for preset in [
+                    PageSizePreset::Original,
+                    PageSizePreset::A4,
+                    PageSizePreset::Letter,
+                    PageSizePreset::Legal,
+                    PageSizePreset::A3,
+                    PageSizePreset::A5,
+                ] {
+                    ui.selectable_value(&mut app.page_size, preset, size_label(preset));
+                }
+            });
+
+        ui.add_space(4.0);
+        ui.label(RichText::new("Orientation").small().color(palette.muted_text));
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut app.page_orientation, PageOrientation::Original, "Original");
+            ui.selectable_value(&mut app.page_orientation, PageOrientation::Portrait, "Portrait");
+            ui.selectable_value(
+                &mut app.page_orientation,
+                PageOrientation::Landscape,
+                "Landscape",
+            );
+        });
+    });
+}
+
 fn show_color_section(ui: &mut Ui, app: &mut PdfOptimizerApp, palette: &ThemePalette) {
-    section_card(ui, palette, "🎨 Color Mode", |ui| {
+    let title = format!("{}  Color Mode", icons::PALETTE);
+    section_card(ui, palette, &title, |ui| {
         let is_orig = matches!(app.color_mode, ColorMode::Original);
         let is_gray = matches!(app.color_mode, ColorMode::Grayscale);
         let is_bw = matches!(app.color_mode, ColorMode::BlackAndWhite { .. });
@@ -79,7 +151,8 @@ fn show_color_section(ui: &mut Ui, app: &mut PdfOptimizerApp, palette: &ThemePal
 }
 
 fn show_ink_saver_section(ui: &mut Ui, app: &mut PdfOptimizerApp, palette: &ThemePalette) {
-    section_card(ui, palette, "🖋 Black Ink Saver", |ui| {
+    let title = format!("{}  Black Ink Saver", icons::DROP_HALF);
+    section_card(ui, palette, &title, |ui| {
         ui.label(
             RichText::new("Reduces dark/black ink density for economical printing.")
                 .small()
@@ -102,7 +175,8 @@ fn show_ink_saver_section(ui: &mut Ui, app: &mut PdfOptimizerApp, palette: &Them
 }
 
 fn show_compression_section(ui: &mut Ui, app: &mut PdfOptimizerApp, palette: &ThemePalette) {
-    section_card(ui, palette, "📦 PDF Compression", |ui| {
+    let title = format!("{}  PDF Compression", icons::ARCHIVE);
+    section_card(ui, palette, &title, |ui| {
         ComboBox::from_label("Preset")
             .selected_text(app.compression_choice.label())
             .show_ui(ui, |ui| {

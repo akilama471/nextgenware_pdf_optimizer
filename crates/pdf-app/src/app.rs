@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{CentralPanel, ColorImage, TextureHandle, TextureOptions};
-use pdf_core::{ColorMode, CompressionOptions, OptimizationConfig, RenderedPage};
+use pdf_core::{
+    ColorMode, CompressionOptions, OptimizationConfig, PageOrientation, PageSizePreset,
+    RenderedPage,
+};
 
 use crate::theme::{ThemePalette, apply_theme};
 use crate::ui::{page_grid, preview, sidebar, status_bar, top_bar};
@@ -33,9 +36,16 @@ pub enum CompressionPresetChoice {
     Custom,
 }
 
+/// View mode for the large center preview stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewViewMode {
+    Optimized,
+    SideBySide,
+    Original,
+}
+
 /// Loaded Before/After preview textures.
 pub struct PreviewState {
-    pub page_num: u32,
     pub before_tex: TextureHandle,
     pub after_tex: TextureHandle,
 }
@@ -55,6 +65,8 @@ pub struct PdfOptimizerApp {
     pub dragged_page_idx: Option<usize>,
 
     pub dark_mode: bool,
+    pub page_size: PageSizePreset,
+    pub page_orientation: PageOrientation,
     pub color_mode: ColorMode,
     pub bw_threshold: u8,
     pub bw_dither: bool,
@@ -62,7 +74,11 @@ pub struct PdfOptimizerApp {
     pub compression_choice: CompressionPresetChoice,
     pub custom_compression: CompressionOptions,
 
+    pub active_preview_page: Option<u32>,
+    pub preview_view_mode: PreviewViewMode,
+    pub preview_zoom: f32,
     pub preview_state: Option<PreviewState>,
+    last_preview_key: Option<(u64, u32, ColorMode, u8)>,
 
     optimize_cancel: Option<Arc<AtomicBool>>,
     optimize_progress: Option<(&'static str, f32)>,
@@ -74,6 +90,10 @@ impl PdfOptimizerApp {
     /// Creates a new application instance and initializes theme & worker thread.
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        cc.egui_ctx.set_fonts(fonts);
+
         let dark_mode = true;
         apply_theme(&cc.egui_ctx, dark_mode);
         let worker = WorkerHandle::spawn(cc.egui_ctx.clone());
@@ -90,13 +110,19 @@ impl PdfOptimizerApp {
             requested_thumbs: HashSet::new(),
             dragged_page_idx: None,
             dark_mode,
+            page_size: PageSizePreset::Original,
+            page_orientation: PageOrientation::Original,
             color_mode: ColorMode::Original,
             bw_threshold: 128,
             bw_dither: false,
             black_ink_reduction_percent: 0,
             compression_choice: CompressionPresetChoice::Starter,
             custom_compression: CompressionOptions::default(),
+            active_preview_page: None,
+            preview_view_mode: PreviewViewMode::Optimized,
+            preview_zoom: 1.0,
             preview_state: None,
+            last_preview_key: None,
             optimize_cancel: None,
             optimize_progress: None,
             last_output_bytes: None,
@@ -173,7 +199,9 @@ impl PdfOptimizerApp {
         self.pages.clear();
         self.thumbnails.clear();
         self.requested_thumbs.clear();
+        self.active_preview_page = None;
         self.preview_state = None;
+        self.last_preview_key = None;
         self.last_output_bytes = None;
         self.status_msg = Some(format!("Loading {}...", path.display()));
 
@@ -214,6 +242,23 @@ impl PdfOptimizerApp {
         }
     }
 
+    pub fn print_optimized_pdf(&mut self) {
+        let Some(doc_id) = self.active_doc_id else {
+            return;
+        };
+        let config = self.build_config();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.optimize_cancel = Some(Arc::clone(&cancel_flag));
+        self.optimize_progress = Some(("Preparing Print", 0.0));
+        self.status_msg = Some("Preparing optimized PDF for printing...".to_owned());
+
+        self.worker.send(WorkerCommand::OptimizeAndPrint {
+            doc_id,
+            config,
+            cancel_flag,
+        });
+    }
+
     pub fn cancel_optimization(&mut self) {
         if let Some(flag) = &self.optimize_cancel {
             flag.store(true, Ordering::Relaxed);
@@ -231,35 +276,55 @@ impl PdfOptimizerApp {
             self.worker.send(WorkerCommand::RenderThumbnail {
                 doc_id,
                 page_num: orig_page_num,
-                max_edge_px: 220,
+                max_edge_px: 260,
             });
         }
     }
 
-    pub fn open_preview_for_active_page(&mut self) {
-        let target = self
-            .pages
-            .iter()
-            .find(|p| !p.removed && p.selected)
-            .or_else(|| self.pages.iter().find(|p| !p.removed))
-            .map(|p| p.orig_page_num);
-
-        if let Some(page_num) = target {
-            self.open_preview_for_page(page_num);
-        }
+    pub fn select_preview_page(&mut self, orig_page_num: u32) {
+        self.active_preview_page = Some(orig_page_num);
     }
 
-    pub fn open_preview_for_page(&mut self, page_num: u32) {
+    pub fn sync_center_preview(&mut self) {
         let Some(doc_id) = self.active_doc_id else {
             return;
         };
-        self.status_msg = Some(format!("Rendering preview for page {page_num}..."));
-        self.worker.send(WorkerCommand::RenderPreview {
+        let Some(page_num) = self.active_preview_page else {
+            return;
+        };
+        let key = (
             doc_id,
             page_num,
-            color_mode: self.color_mode,
-            ink_percent: self.black_ink_reduction_percent,
-        });
+            self.color_mode,
+            self.black_ink_reduction_percent,
+        );
+        if self.last_preview_key != Some(key) {
+            self.last_preview_key = Some(key);
+            self.worker.send(WorkerCommand::RenderPreview {
+                doc_id,
+                page_num,
+                color_mode: self.color_mode,
+                ink_percent: self.black_ink_reduction_percent,
+            });
+        }
+    }
+
+    pub fn step_active_preview_page(&mut self, delta: isize) {
+        let active: Vec<u32> = self
+            .pages
+            .iter()
+            .filter(|p| !p.removed)
+            .map(|p| p.orig_page_num)
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        let cur = self
+            .active_preview_page
+            .and_then(|p| active.iter().position(|&x| x == p))
+            .unwrap_or(0);
+        let next = cur.saturating_add_signed(delta).min(active.len() - 1);
+        self.active_preview_page = Some(active[next]);
     }
 
     pub fn set_all_selected(&mut self, selected: bool) {
@@ -292,6 +357,15 @@ impl PdfOptimizerApp {
                 p.removed = true;
                 p.selected = false;
             }
+        }
+        if let Some(cur) = self.active_preview_page
+            && !self.pages.iter().any(|p| !p.removed && p.orig_page_num == cur)
+        {
+            self.active_preview_page = self
+                .pages
+                .iter()
+                .find(|p| !p.removed)
+                .map(|p| p.orig_page_num);
         }
     }
 
@@ -349,6 +423,8 @@ impl PdfOptimizerApp {
 
         OptimizationConfig {
             page_order: (!is_default_order).then_some(kept),
+            page_size: self.page_size,
+            page_orientation: self.page_orientation,
             color_mode: self.color_mode,
             black_ink_reduction_percent: self.black_ink_reduction_percent,
             compression: self.compression_choice.into_preset(self.custom_compression),
@@ -369,6 +445,8 @@ impl PdfOptimizerApp {
                     self.total_pages = page_count;
                     self.original_bytes = original_bytes;
                     self.reset_pages();
+                    self.active_preview_page = (page_count > 0).then_some(1);
+                    self.last_preview_key = None;
                     self.status_msg = Some(format!("Loaded {page_count} pages."));
                 }
                 WorkerEvent::LoadFailed(error) => {
@@ -406,7 +484,6 @@ impl PdfOptimizerApp {
                             after,
                         );
                         self.preview_state = Some(PreviewState {
-                            page_num,
                             before_tex,
                             after_tex,
                         });
@@ -432,6 +509,13 @@ impl PdfOptimizerApp {
                         self.optimize_cancel = None;
                         self.last_output_bytes = Some(output_bytes);
                         self.status_msg = Some(format!("Saved to {}", output_path.display()));
+                    }
+                }
+                WorkerEvent::PrintLaunched { doc_id, message } => {
+                    if self.active_doc_id == Some(doc_id) {
+                        self.optimize_progress = None;
+                        self.optimize_cancel = None;
+                        self.status_msg = Some(message);
                     }
                 }
                 WorkerEvent::OptimizeFailed { doc_id, error } => {
@@ -468,22 +552,30 @@ impl eframe::App for PdfOptimizerApp {
         let ctx = ui.ctx().clone();
         self.poll_worker(&ctx);
         self.handle_dropped_files(&ctx);
+        self.sync_center_preview();
 
+        let is_dragging_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let palette = ThemePalette::for_mode(self.dark_mode);
 
         top_bar::show_top_bar(ui, self, &palette);
         status_bar::show_status_bar(ui, self, &palette);
         sidebar::show_sidebar(ui, self, &palette);
 
+        if self.has_document() {
+            page_grid::show_left_thumbnail_sidebar(ui, self, &palette);
+        }
+
         CentralPanel::default().show(ui, |ui| {
             if self.has_document() {
-                page_grid::show_page_grid(ui, self, &palette);
+                preview::show_center_preview(ui, self, &palette);
             } else {
-                top_bar::show_empty_state(ui, self, &palette);
+                top_bar::show_empty_state(ui, self, &palette, is_dragging_file);
             }
         });
 
-        preview::show_preview_window(&ctx, self, &palette);
+        if is_dragging_file && self.has_document() {
+            top_bar::show_drag_overlay(&ctx, &palette);
+        }
     }
 }
 

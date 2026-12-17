@@ -57,7 +57,7 @@ pub fn show_status_bar(ui: &mut Ui, app: &mut PdfOptimizerApp, palette: &ThemePa
                         );
                     }
                 } else {
-                    ui.label(RichText::new("Ready — open a PDF to begin").color(palette.muted_text));
+                    ui.label(RichText::new("Ready - open a PDF to begin").color(palette.muted_text));
                 }
 
                 if let Some(status) = app.status_message() {

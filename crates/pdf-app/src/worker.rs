@@ -35,6 +35,12 @@ pub enum WorkerCommand {
         config: OptimizationConfig,
         cancel_flag: Arc<AtomicBool>,
     },
+    /// Run the optimization pipeline to a temp file and send to the OS printer.
+    OptimizeAndPrint {
+        doc_id: u64,
+        config: OptimizationConfig,
+        cancel_flag: Arc<AtomicBool>,
+    },
 }
 
 /// Events sent from the background worker back to the UI thread.
@@ -73,6 +79,8 @@ pub enum WorkerEvent {
         output_path: PathBuf,
         output_bytes: u64,
     },
+    /// Print job was dispatched to the OS.
+    PrintLaunched { doc_id: u64, message: String },
     /// Optimization failed or was cancelled.
     OptimizeFailed { doc_id: u64, error: String },
 }
@@ -121,6 +129,7 @@ fn worker_loop(
     egui_ctx: egui::Context,
 ) {
     let mut state: Option<LoadedState> = None;
+    let mut cached_preview_base: Option<(u64, u32, RenderedPage)> = None;
 
     let emit = |evt: WorkerEvent| {
         let _ = evt_tx.send(evt);
@@ -130,6 +139,7 @@ fn worker_loop(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCommand::OpenFile { doc_id, path } => {
+                cached_preview_base = None;
                 match PdfDocument::open(&path) {
                     Ok(doc) => {
                         let page_count = doc.page_count();
@@ -179,19 +189,29 @@ fn worker_loop(
                 let Some(loaded) = state.as_ref().filter(|s| s.doc_id == doc_id) else {
                     continue;
                 };
-                if let Some(renderer) = &loaded.renderer
-                    && let Ok(before) = renderer.render_page_fit(page_num, 680)
+                let before = if let Some((c_doc, c_page, ref base)) = cached_preview_base
+                    && c_doc == doc_id
+                    && c_page == page_num
                 {
-                    let mut after = before.clone();
-                    apply_color_mode_to_rgba(&mut after.rgba, color_mode);
-                    apply_ink_reduction_to_rgba(&mut after.rgba, ink_percent);
-                    emit(WorkerEvent::PreviewReady {
-                        doc_id,
-                        page_num,
-                        before,
-                        after,
-                    });
-                }
+                    base.clone()
+                } else if let Some(renderer) = &loaded.renderer
+                    && let Ok(rendered) = renderer.render_page_fit(page_num, 1600)
+                {
+                    cached_preview_base = Some((doc_id, page_num, rendered.clone()));
+                    rendered
+                } else {
+                    continue;
+                };
+
+                let mut after = before.clone();
+                apply_color_mode_to_rgba(&mut after.rgba, color_mode);
+                apply_ink_reduction_to_rgba(&mut after.rgba, ink_percent);
+                emit(WorkerEvent::PreviewReady {
+                    doc_id,
+                    page_num,
+                    before,
+                    after,
+                });
             }
             WorkerCommand::OptimizeAndSave {
                 doc_id,
@@ -233,6 +253,99 @@ fn worker_loop(
                     }),
                 }
             }
+            WorkerCommand::OptimizeAndPrint {
+                doc_id,
+                config,
+                cancel_flag,
+            } => {
+                let Some(loaded) = state.as_ref().filter(|s| s.doc_id == doc_id) else {
+                    continue;
+                };
+
+                let mut work_doc = loaded.doc.clone();
+                let pipeline = OptimizationPipeline::standard();
+                let result = pipeline.run(work_doc.inner_mut(), &config, &cancel_flag, |upd| {
+                    emit(WorkerEvent::OptimizeProgress {
+                        doc_id,
+                        pass_name: upd.pass_name,
+                        progress: upd.progress,
+                    });
+                });
+
+                match result {
+                    Ok(_) => {
+                        let temp_path = std::env::temp_dir()
+                            .join(format!("nextgenware_pdf_optimizer_print_{doc_id}.pdf"));
+                        match work_doc.save_to_path(&temp_path) {
+                            Ok(_) => match print_pdf_file(&temp_path) {
+                                Ok(message) => emit(WorkerEvent::PrintLaunched { doc_id, message }),
+                                Err(error) => emit(WorkerEvent::OptimizeFailed { doc_id, error }),
+                            },
+                            Err(err) => emit(WorkerEvent::OptimizeFailed {
+                                doc_id,
+                                error: err.to_string(),
+                            }),
+                        }
+                    }
+                    Err(err) => emit(WorkerEvent::OptimizeFailed {
+                        doc_id,
+                        error: err.to_string(),
+                    }),
+                }
+            }
+        }
+    }
+}
+
+fn print_pdf_file(path: &std::path::Path) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        let print_status = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &format!("Start-Process -FilePath '{escaped}' -Verb Print"),
+            ])
+            .status();
+
+        if let Ok(status) = print_status
+            && status.success()
+        {
+            return Ok("Sent optimized PDF to default printer.".to_owned());
+        }
+
+        // Fallback if no Print shell verb is registered (e.g. Edge as default PDF viewer)
+        let open_status = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &format!("Start-Process -FilePath '{escaped}'"),
+            ])
+            .status()
+            .map_err(|e| format!("failed to launch PDF viewer for printing: {e}"))?;
+
+        if open_status.success() {
+            Ok("Opened optimized PDF in default viewer (press Ctrl+P to print).".to_owned())
+        } else {
+            Err("could not launch printer or default PDF viewer".to_owned())
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let status = std::process::Command::new("lp")
+            .arg(path)
+            .status()
+            .map_err(|e| format!("failed to invoke lp: {e}"))?;
+        if status.success() {
+            Ok("Sent optimized PDF to default printer.".to_owned())
+        } else {
+            Err("lp exited with an error".to_owned())
         }
     }
 }
