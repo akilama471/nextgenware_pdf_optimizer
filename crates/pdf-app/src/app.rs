@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{CentralPanel, ColorImage, TextureHandle, TextureOptions};
 use pdf_core::{
-    ColorMode, CompressionOptions, OptimizationConfig, PageOrientation, PageSizePreset,
-    RenderedPage,
+    ColorMode, CompressionOptions, InkTarget, OptimizationConfig, PageOrientation, PageSizePreset,
+    PagesPerSheet, RenderedPage,
 };
 
 use crate::theme::{ThemePalette, apply_theme};
@@ -67,10 +67,12 @@ pub struct PdfOptimizerApp {
     pub dark_mode: bool,
     pub page_size: PageSizePreset,
     pub page_orientation: PageOrientation,
+    pub pages_per_sheet: PagesPerSheet,
     pub color_mode: ColorMode,
     pub bw_threshold: u8,
     pub bw_dither: bool,
     pub black_ink_reduction_percent: u8,
+    pub ink_target: InkTarget,
     pub compression_choice: CompressionPresetChoice,
     pub custom_compression: CompressionOptions,
 
@@ -78,7 +80,16 @@ pub struct PdfOptimizerApp {
     pub preview_view_mode: PreviewViewMode,
     pub preview_zoom: f32,
     pub preview_state: Option<PreviewState>,
-    last_preview_key: Option<(u64, u32, ColorMode, u8)>,
+    last_preview_key: Option<(
+        u64,
+        u32,
+        PageSizePreset,
+        PageOrientation,
+        PagesPerSheet,
+        ColorMode,
+        u8,
+    )>,
+    last_thumb_layout: (PageSizePreset, PageOrientation),
 
     optimize_cancel: Option<Arc<AtomicBool>>,
     optimize_progress: Option<(&'static str, f32)>,
@@ -112,10 +123,12 @@ impl PdfOptimizerApp {
             dark_mode,
             page_size: PageSizePreset::Original,
             page_orientation: PageOrientation::Original,
+            pages_per_sheet: PagesPerSheet::One,
             color_mode: ColorMode::Original,
             bw_threshold: 128,
             bw_dither: false,
             black_ink_reduction_percent: 0,
+            ink_target: InkTarget::All,
             compression_choice: CompressionPresetChoice::Starter,
             custom_compression: CompressionOptions::default(),
             active_preview_page: None,
@@ -123,6 +136,7 @@ impl PdfOptimizerApp {
             preview_zoom: 1.0,
             preview_state: None,
             last_preview_key: None,
+            last_thumb_layout: (PageSizePreset::Original, PageOrientation::Original),
             optimize_cancel: None,
             optimize_progress: None,
             last_output_bytes: None,
@@ -277,6 +291,8 @@ impl PdfOptimizerApp {
                 doc_id,
                 page_num: orig_page_num,
                 max_edge_px: 260,
+                page_size: self.page_size,
+                page_orientation: self.page_orientation,
             });
         }
     }
@@ -292,17 +308,44 @@ impl PdfOptimizerApp {
         let Some(page_num) = self.active_preview_page else {
             return;
         };
+        let cur_layout = (self.page_size, self.page_orientation);
+        if self.last_thumb_layout != cur_layout {
+            self.last_thumb_layout = cur_layout;
+            self.thumbnails.clear();
+            self.requested_thumbs.clear();
+        }
         let key = (
             doc_id,
             page_num,
+            self.page_size,
+            self.page_orientation,
+            self.pages_per_sheet,
             self.color_mode,
             self.black_ink_reduction_percent,
         );
         if self.last_preview_key != Some(key) {
             self.last_preview_key = Some(key);
+            let n = self.pages_per_sheet.count();
+            let active: Vec<u32> = self
+                .pages
+                .iter()
+                .filter(|p| !p.removed)
+                .map(|p| p.orig_page_num)
+                .collect();
+            let pos = active.iter().position(|&p| p == page_num).unwrap_or(0);
+            let start = (pos / n) * n;
+            let sheet_pages = active
+                .get(start..(start + n).min(active.len()))
+                .unwrap_or(&[page_num])
+                .to_vec();
+
             self.worker.send(WorkerCommand::RenderPreview {
                 doc_id,
                 page_num,
+                sheet_pages,
+                page_size: self.page_size,
+                page_orientation: self.page_orientation,
+                pages_per_sheet: self.pages_per_sheet,
                 color_mode: self.color_mode,
                 ink_percent: self.black_ink_reduction_percent,
             });
@@ -425,8 +468,10 @@ impl PdfOptimizerApp {
             page_order: (!is_default_order).then_some(kept),
             page_size: self.page_size,
             page_orientation: self.page_orientation,
+            pages_per_sheet: self.pages_per_sheet,
             color_mode: self.color_mode,
             black_ink_reduction_percent: self.black_ink_reduction_percent,
+            ink_target: self.ink_target,
             compression: self.compression_choice.into_preset(self.custom_compression),
         }
     }

@@ -76,14 +76,26 @@ pub fn show_center_preview(ui: &mut Ui, app: &mut PdfOptimizerApp, palette: &The
             let tex = &preview.after_tex;
             let size = fit_size(tex.resolution_vec2(), avail.x - 16.0, avail.y - 16.0) * zoom;
             ui.centered_and_justified(|ui| {
-                ui.image((tex.id(), size));
+                let resp = ui.image((tex.id(), size));
+                ui.painter().rect_stroke(
+                    resp.rect,
+                    0.0,
+                    egui::Stroke::new(1.0, palette.card_border),
+                    egui::StrokeKind::Outside,
+                );
             });
         }
         PreviewViewMode::Original => {
             let tex = &preview.before_tex;
             let size = fit_size(tex.resolution_vec2(), avail.x - 16.0, avail.y - 16.0) * zoom;
             ui.centered_and_justified(|ui| {
-                ui.image((tex.id(), size));
+                let resp = ui.image((tex.id(), size));
+                ui.painter().rect_stroke(
+                    resp.rect,
+                    0.0,
+                    egui::Stroke::new(1.0, palette.card_border),
+                    egui::StrokeKind::Outside,
+                );
             });
         }
         PreviewViewMode::SideBySide => {
@@ -94,7 +106,13 @@ pub fn show_center_preview(ui: &mut Ui, app: &mut PdfOptimizerApp, palette: &The
                     ui.label(RichText::new("Original").strong().color(palette.muted_text));
                     let tex = &preview.before_tex;
                     let size = fit_size(tex.resolution_vec2(), half_w, max_h) * zoom;
-                    ui.image((tex.id(), size));
+                    let resp = ui.image((tex.id(), size));
+                    ui.painter().rect_stroke(
+                        resp.rect,
+                        0.0,
+                        egui::Stroke::new(1.0, palette.card_border),
+                        egui::StrokeKind::Outside,
+                    );
                 });
                 cols[1].vertical_centered(|ui| {
                     ui.label(
@@ -104,7 +122,13 @@ pub fn show_center_preview(ui: &mut Ui, app: &mut PdfOptimizerApp, palette: &The
                     );
                     let tex = &preview.after_tex;
                     let size = fit_size(tex.resolution_vec2(), half_w, max_h) * zoom;
-                    ui.image((tex.id(), size));
+                    let resp = ui.image((tex.id(), size));
+                    ui.painter().rect_stroke(
+                        resp.rect,
+                        0.0,
+                        egui::Stroke::new(1.0, palette.accent),
+                        egui::StrokeKind::Outside,
+                    );
                 });
             });
         }

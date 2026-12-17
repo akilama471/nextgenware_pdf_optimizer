@@ -1,5 +1,6 @@
 //! Non-blocking background worker for PDF loading, thumbnail rendering, and optimization.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -7,8 +8,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use pdf_core::{
-    ColorMode, HayroRenderer, OptimizationConfig, OptimizationPipeline, PdfDocument, RenderedPage,
-    apply_color_mode_to_rgba, apply_ink_reduction_to_rgba,
+    ColorMode, HayroRenderer, OptimizationConfig, OptimizationPipeline, PageOrientation,
+    PageSizePreset, PagesPerSheet, PdfDocument, RenderedPage, apply_color_mode_to_rgba,
+    apply_ink_reduction_to_rgba, apply_nup_to_rgba, apply_page_layout_to_rgba,
 };
 
 /// Commands sent from the UI thread to the background worker.
@@ -20,11 +22,17 @@ pub enum WorkerCommand {
         doc_id: u64,
         page_num: u32,
         max_edge_px: u32,
+        page_size: PageSizePreset,
+        page_orientation: PageOrientation,
     },
-    /// Render a before/after preview for a single page.
+    /// Render a before/after preview for a single page (or N-up sheet).
     RenderPreview {
         doc_id: u64,
         page_num: u32,
+        sheet_pages: Vec<u32>,
+        page_size: PageSizePreset,
+        page_orientation: PageOrientation,
+        pages_per_sheet: PagesPerSheet,
         color_mode: ColorMode,
         ink_percent: u8,
     },
@@ -130,6 +138,7 @@ fn worker_loop(
 ) {
     let mut state: Option<LoadedState> = None;
     let mut cached_preview_base: Option<(u64, u32, RenderedPage)> = None;
+    let mut cached_thumbs: HashMap<(u64, u32), RenderedPage> = HashMap::new();
 
     let emit = |evt: WorkerEvent| {
         let _ = evt_tx.send(evt);
@@ -140,6 +149,7 @@ fn worker_loop(
         match cmd {
             WorkerCommand::OpenFile { doc_id, path } => {
                 cached_preview_base = None;
+                cached_thumbs.clear();
                 match PdfDocument::open(&path) {
                     Ok(doc) => {
                         let page_count = doc.page_count();
@@ -166,23 +176,36 @@ fn worker_loop(
                 doc_id,
                 page_num,
                 max_edge_px,
+                page_size,
+                page_orientation,
             } => {
                 let Some(loaded) = state.as_ref().filter(|s| s.doc_id == doc_id) else {
                     continue;
                 };
-                if let Some(renderer) = &loaded.renderer
+                let base = if let Some(cached) = cached_thumbs.get(&(doc_id, page_num)) {
+                    cached.clone()
+                } else if let Some(renderer) = &loaded.renderer
                     && let Ok(rendered) = renderer.render_page_fit(page_num, max_edge_px)
                 {
-                    emit(WorkerEvent::ThumbnailReady {
-                        doc_id,
-                        page_num,
-                        rendered,
-                    });
-                }
+                    cached_thumbs.insert((doc_id, page_num), rendered.clone());
+                    rendered
+                } else {
+                    continue;
+                };
+                let rendered = apply_page_layout_to_rgba(&base, page_size, page_orientation);
+                emit(WorkerEvent::ThumbnailReady {
+                    doc_id,
+                    page_num,
+                    rendered,
+                });
             }
             WorkerCommand::RenderPreview {
                 doc_id,
                 page_num,
+                sheet_pages,
+                page_size,
+                page_orientation,
+                pages_per_sheet,
                 color_mode,
                 ink_percent,
             } => {
@@ -203,7 +226,37 @@ fn worker_loop(
                     continue;
                 };
 
-                let mut after = before.clone();
+                let mut after = if pages_per_sheet == PagesPerSheet::One {
+                    apply_page_layout_to_rgba(&before, page_size, page_orientation)
+                } else {
+                    let mut laid_out: Vec<RenderedPage> = Vec::with_capacity(sheet_pages.len());
+                    let target_edge = if pages_per_sheet == PagesPerSheet::Two {
+                        1000
+                    } else {
+                        800
+                    };
+                    for &p in &sheet_pages {
+                        if p == page_num {
+                            laid_out.push(apply_page_layout_to_rgba(
+                                &before,
+                                page_size,
+                                page_orientation,
+                            ));
+                        } else if let Some(renderer) = &loaded.renderer
+                            && let Ok(r) = renderer.render_page_fit(p, target_edge)
+                        {
+                            laid_out.push(apply_page_layout_to_rgba(
+                                &r,
+                                page_size,
+                                page_orientation,
+                            ));
+                        }
+                    }
+                    let (sw, sh) = laid_out
+                        .first()
+                        .map_or((before.width, before.height), |p| (p.width, p.height));
+                    apply_nup_to_rgba(&laid_out, pages_per_sheet, sw, sh)
+                };
                 apply_color_mode_to_rgba(&mut after.rgba, color_mode);
                 apply_ink_reduction_to_rgba(&mut after.rgba, ink_percent);
                 emit(WorkerEvent::PreviewReady {

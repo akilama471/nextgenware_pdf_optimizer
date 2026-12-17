@@ -2,7 +2,10 @@
 
 use egui::{ComboBox, Panel, RichText, ScrollArea, Slider, Ui};
 use egui_phosphor::regular as icons;
-use pdf_core::{ColorMode, CompressionOptions, CompressionPreset, PageOrientation, PageSizePreset};
+use pdf_core::{
+    ColorMode, CompressionOptions, CompressionPreset, InkTarget, PageOrientation, PageSizePreset,
+    PagesPerSheet,
+};
 
 use crate::app::{CompressionPresetChoice, PdfOptimizerApp};
 use crate::theme::ThemePalette;
@@ -117,6 +120,18 @@ fn show_page_layout_section(ui: &mut Ui, app: &mut PdfOptimizerApp, palette: &Th
                 "Landscape",
             );
         });
+
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Pages per Sheet (Quick N-up)")
+                .small()
+                .color(palette.muted_text),
+        );
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut app.pages_per_sheet, PagesPerSheet::One, "1 (Normal)");
+            ui.selectable_value(&mut app.pages_per_sheet, PagesPerSheet::Two, "2-up");
+            ui.selectable_value(&mut app.pages_per_sheet, PagesPerSheet::Four, "4-up");
+        });
     });
 }
 
@@ -171,6 +186,19 @@ fn show_ink_saver_section(ui: &mut Ui, app: &mut PdfOptimizerApp, palette: &Them
                 .small()
                 .color(palette.muted_text),
         );
+
+        let mut images_only = app.ink_target == InkTarget::ImagesOnly;
+        if ui
+            .checkbox(&mut images_only, "Images only (keep text crisp)")
+            .on_hover_text("Apply ink reduction only to embedded images, leaving vector text solid black")
+            .changed()
+        {
+            app.ink_target = if images_only {
+                InkTarget::ImagesOnly
+            } else {
+                InkTarget::All
+            };
+        }
     });
 }
 
