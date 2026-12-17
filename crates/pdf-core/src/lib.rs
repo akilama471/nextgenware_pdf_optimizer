@@ -7,7 +7,10 @@ pub mod passes;
 pub mod pipeline;
 pub mod render;
 
-pub use config::{ColorMode, CompressionOptions, CompressionPreset, OptimizationConfig};
+pub use config::{
+    ColorMode, CompressionOptions, CompressionPreset, OptimizationConfig, PageOrientation,
+    PageSizePreset,
+};
 pub use document::PdfDocument;
 pub use error::PdfError;
 pub use passes::color_mode::apply_color_mode_to_rgba;

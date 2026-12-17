@@ -7,7 +7,7 @@ use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 use pdf_core::{
     ColorMode, CompressionPreset, HayroRenderer, OptimizationConfig, OptimizationPipeline,
-    PdfDocument,
+    PageOrientation, PageSizePreset, PdfDocument,
 };
 
 /// Builds a synthetic 3-page color PDF with vector graphics and an embedded RGB image.
@@ -120,6 +120,7 @@ fn remove_and_rearrange_pages_updates_page_count_and_order() {
         color_mode: ColorMode::Original,
         black_ink_reduction_percent: 0,
         compression: CompressionPreset::Lossless,
+        ..Default::default()
     };
 
     let cancel = AtomicBool::new(false).into();
@@ -159,6 +160,7 @@ fn grayscale_and_ink_reduction_preserve_valid_renderable_pdf() {
         color_mode: ColorMode::Grayscale,
         black_ink_reduction_percent: 40,
         compression: CompressionPreset::Starter,
+        ..Default::default()
     };
 
     let cancel = AtomicBool::new(false).into();
@@ -214,6 +216,7 @@ fn black_and_white_mode_quantizes_operators_and_images() {
         },
         black_ink_reduction_percent: 0,
         compression: CompressionPreset::None,
+        ..Default::default()
     };
 
     let cancel = AtomicBool::new(false).into();
@@ -234,4 +237,44 @@ fn black_and_white_mode_quantizes_operators_and_images() {
             );
         }
     }
+}
+
+#[test]
+fn page_size_and_orientation_updates_mediabox_and_renders() {
+    let bytes = build_test_pdf_bytes();
+    let mut pdf = PdfDocument::from_bytes(bytes).unwrap();
+
+    let config = OptimizationConfig {
+        page_size: PageSizePreset::A4,
+        page_orientation: PageOrientation::Landscape,
+        compression: CompressionPreset::None,
+        ..Default::default()
+    };
+
+    let cancel = AtomicBool::new(false).into();
+    OptimizationPipeline::standard()
+        .run(pdf.inner_mut(), &config, &cancel, |_| {})
+        .unwrap();
+
+    let first_page_id = pdf.inner().get_pages()[&1];
+    let media_box = pdf
+        .inner()
+        .get_object(first_page_id)
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"MediaBox")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let w = media_box[2].as_float().unwrap();
+    let h = media_box[3].as_float().unwrap();
+    assert!((w - 841.89).abs() < 0.1, "expected A4 landscape width 841.89, got {w}");
+    assert!((h - 595.28).abs() < 0.1, "expected A4 landscape height 595.28, got {h}");
+
+    let mut saved = Vec::new();
+    pdf.inner_mut().save_to(&mut saved).unwrap();
+    let renderer = HayroRenderer::new(Arc::from(saved)).unwrap();
+    let rendered = renderer.render_page_fit(1, 200).unwrap();
+    assert!(rendered.width > rendered.height, "expected landscape rendered image");
 }

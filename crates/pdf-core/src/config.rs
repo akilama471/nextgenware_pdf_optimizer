@@ -1,5 +1,51 @@
 //! Configuration types for PDF optimization passes.
 
+/// Target page size preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageSizePreset {
+    /// Preserve each page's original dimensions.
+    #[default]
+    Original,
+    /// ISO A4 (210 × 297 mm / 595.28 × 841.89 pt).
+    A4,
+    /// US Letter (8.5 × 11 in / 612 × 792 pt).
+    Letter,
+    /// US Legal (8.5 × 14 in / 612 × 1008 pt).
+    Legal,
+    /// ISO A3 (297 × 420 mm / 841.89 × 1190.55 pt).
+    A3,
+    /// ISO A5 (148 × 210 mm / 419.53 × 595.28 pt).
+    A5,
+}
+
+impl PageSizePreset {
+    /// Returns portrait `(width_pt, height_pt)` in PDF points (1/72 inch),
+    /// or `None` for [`Self::Original`].
+    #[must_use]
+    pub const fn portrait_points(self) -> Option<(f64, f64)> {
+        match self {
+            Self::Original => None,
+            Self::A4 => Some((595.28, 841.89)),
+            Self::Letter => Some((612.0, 792.0)),
+            Self::Legal => Some((612.0, 1008.0)),
+            Self::A3 => Some((841.89, 1190.55)),
+            Self::A5 => Some((419.53, 595.28)),
+        }
+    }
+}
+
+/// Target page orientation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageOrientation {
+    /// Preserve each page's original orientation.
+    #[default]
+    Original,
+    /// Force Portrait (`height >= width`).
+    Portrait,
+    /// Force Landscape (`width >= height`).
+    Landscape,
+}
+
 /// Target color conversion mode for PDF pages and embedded images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorMode {
@@ -92,6 +138,10 @@ pub struct OptimizationConfig {
     /// Ordered list of 1-based source page numbers to keep.
     /// When `None`, all pages are kept in their original order.
     pub page_order: Option<Vec<u32>>,
+    /// Target page size preset.
+    pub page_size: PageSizePreset,
+    /// Target page orientation.
+    pub page_orientation: PageOrientation,
     /// Color conversion mode.
     pub color_mode: ColorMode,
     /// Black ink reduction percentage (`0..=70`). `0` disables ink reduction.
@@ -104,6 +154,8 @@ impl Default for OptimizationConfig {
     fn default() -> Self {
         Self {
             page_order: None,
+            page_size: PageSizePreset::Original,
+            page_orientation: PageOrientation::Original,
             color_mode: ColorMode::Original,
             black_ink_reduction_percent: 0,
             compression: CompressionPreset::Starter,
