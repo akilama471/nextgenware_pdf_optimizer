@@ -3,7 +3,7 @@
 use image::DynamicImage;
 use lopdf::{Document, Object};
 
-use crate::config::OptimizationConfig;
+use crate::config::{InkTarget, OptimizationConfig};
 use crate::error::PdfError;
 use crate::passes::image_util::{decode_pdf_image, encode_pdf_image};
 use crate::passes::{collect_image_xobject_ids, obj_to_f64, rewrite_content_streams};
@@ -35,9 +35,11 @@ impl OptimizationPass for InkReductionPass {
         }
         let factor = f32::from(percent) / 100.0;
 
-        let streams_modified = rewrite_content_streams(doc, ctx, |op| {
-            reduce_operator_ink(op, f64::from(factor))
-        })?;
+        let streams_modified = if config.ink_target == InkTarget::All {
+            rewrite_content_streams(doc, ctx, |op| reduce_operator_ink(op, f64::from(factor)))?
+        } else {
+            0
+        };
 
         let image_ids = collect_image_xobject_ids(doc);
         let mut images_modified = 0u32;
