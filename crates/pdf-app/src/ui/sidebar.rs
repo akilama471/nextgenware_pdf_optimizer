@@ -162,6 +162,21 @@ fn show_color_section(ui: &mut Ui, app: &mut PdfOptimizerApp, palette: &ThemePal
             app.bw_threshold = *threshold;
             app.bw_dither = *dither;
         }
+
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut app.print_safe_rasterize,
+            "Print-safe exact render (browser-style)",
+        )
+        .on_hover_text("Composites each page at print DPI so transparent diagrams & masks always match the preview");
+
+        if app.print_safe_rasterize {
+            ui.add(
+                Slider::new(&mut app.rasterize_dpi, 120..=300)
+                    .suffix(" DPI")
+                    .text("Print DPI"),
+            );
+        }
     });
 }
 

@@ -1,6 +1,6 @@
 //! Non-blocking background worker for PDF loading, thumbnail rendering, and optimization.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -8,9 +8,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use pdf_core::{
-    ColorMode, HayroRenderer, OptimizationConfig, OptimizationPipeline, PageOrientation,
-    PageSizePreset, PagesPerSheet, PdfDocument, RenderedPage, apply_color_mode_to_rgba,
-    apply_ink_reduction_to_rgba, apply_nup_to_rgba, apply_page_layout_to_rgba,
+    ColorMode, CompressionPreset, HayroRenderer, InkTarget, OptimizationConfig,
+    OptimizationPipeline, PageOrientation, PageSizePreset, PagesPerSheet, PdfDocument,
+    RenderedPage, apply_color_mode_to_rgba, apply_ink_reduction_to_rgba, apply_nup_to_rgba,
+    apply_page_layout_to_rgba,
 };
 
 /// Commands sent from the UI thread to the background worker.
@@ -35,6 +36,7 @@ pub enum WorkerCommand {
         pages_per_sheet: PagesPerSheet,
         color_mode: ColorMode,
         ink_percent: u8,
+        ink_target: InkTarget,
     },
     /// Run the optimization pipeline and save to `output_path`.
     OptimizeAndSave {
@@ -68,11 +70,11 @@ pub enum WorkerEvent {
         page_num: u32,
         rendered: RenderedPage,
     },
-    /// Before/after preview rendered.
+    /// Before/after preview rendered (`before` is `None` when unchanged for the same page).
     PreviewReady {
         doc_id: u64,
         page_num: u32,
-        before: RenderedPage,
+        before: Option<RenderedPage>,
         after: RenderedPage,
     },
     /// Optimization pipeline progress update.
@@ -138,17 +140,40 @@ fn worker_loop(
 ) {
     let mut state: Option<LoadedState> = None;
     let mut cached_preview_base: Option<(u64, u32, RenderedPage)> = None;
+    let mut last_sent_before: Option<(u64, u32)> = None;
     let mut cached_thumbs: HashMap<(u64, u32), RenderedPage> = HashMap::new();
+    let mut pending: VecDeque<WorkerCommand> = VecDeque::new();
 
     let emit = |evt: WorkerEvent| {
         let _ = evt_tx.send(evt);
         egui_ctx.request_repaint();
     };
 
-    while let Ok(cmd) = cmd_rx.recv() {
+    loop {
+        if pending.is_empty() {
+            let Ok(first) = cmd_rx.recv() else {
+                break;
+            };
+            pending.push_back(first);
+        }
+
+        // Drain any queued commands and coalesce redundant RenderPreview requests
+        // so slider drags never build up a laggy backlog.
+        while let Ok(next) = cmd_rx.try_recv() {
+            if matches!(next, WorkerCommand::RenderPreview { .. }) {
+                pending.retain(|c| !matches!(c, WorkerCommand::RenderPreview { .. }));
+            }
+            pending.push_back(next);
+        }
+
+        let Some(cmd) = pending.pop_front() else {
+            continue;
+        };
+
         match cmd {
             WorkerCommand::OpenFile { doc_id, path } => {
                 cached_preview_base = None;
+                last_sent_before = None;
                 cached_thumbs.clear();
                 match PdfDocument::open(&path) {
                     Ok(doc) => {
@@ -208,6 +233,7 @@ fn worker_loop(
                 pages_per_sheet,
                 color_mode,
                 ink_percent,
+                ink_target,
             } => {
                 let Some(loaded) = state.as_ref().filter(|s| s.doc_id == doc_id) else {
                     continue;
@@ -218,7 +244,7 @@ fn worker_loop(
                 {
                     base.clone()
                 } else if let Some(renderer) = &loaded.renderer
-                    && let Ok(rendered) = renderer.render_page_fit(page_num, 1600)
+                    && let Ok(rendered) = renderer.render_page_fit(page_num, 1400)
                 {
                     cached_preview_base = Some((doc_id, page_num, rendered.clone()));
                     rendered
@@ -226,43 +252,71 @@ fn worker_loop(
                     continue;
                 };
 
-                let mut after = if pages_per_sheet == PagesPerSheet::One {
-                    apply_page_layout_to_rgba(&before, page_size, page_orientation)
+                let after = if ink_percent > 0 && ink_target == InkTarget::ImagesOnly {
+                    render_exact_preview_sheet(
+                        &loaded.doc,
+                        &sheet_pages,
+                        page_size,
+                        page_orientation,
+                        pages_per_sheet,
+                        color_mode,
+                        ink_percent,
+                        ink_target,
+                    )
+                    .unwrap_or_else(|| {
+                        let mut fallback =
+                            apply_page_layout_to_rgba(&before, page_size, page_orientation);
+                        apply_color_mode_to_rgba(&mut fallback.rgba, color_mode);
+                        fallback
+                    })
                 } else {
-                    let mut laid_out: Vec<RenderedPage> = Vec::with_capacity(sheet_pages.len());
-                    let target_edge = if pages_per_sheet == PagesPerSheet::Two {
-                        1000
+                    let mut out = if pages_per_sheet == PagesPerSheet::One {
+                        apply_page_layout_to_rgba(&before, page_size, page_orientation)
                     } else {
-                        800
-                    };
-                    for &p in &sheet_pages {
-                        if p == page_num {
-                            laid_out.push(apply_page_layout_to_rgba(
-                                &before,
-                                page_size,
-                                page_orientation,
-                            ));
-                        } else if let Some(renderer) = &loaded.renderer
-                            && let Ok(r) = renderer.render_page_fit(p, target_edge)
-                        {
-                            laid_out.push(apply_page_layout_to_rgba(
-                                &r,
-                                page_size,
-                                page_orientation,
-                            ));
+                        let mut laid_out: Vec<RenderedPage> = Vec::with_capacity(sheet_pages.len());
+                        let target_edge = if pages_per_sheet == PagesPerSheet::Two {
+                            1000
+                        } else {
+                            800
+                        };
+                        for &p in &sheet_pages {
+                            if p == page_num {
+                                laid_out.push(apply_page_layout_to_rgba(
+                                    &before,
+                                    page_size,
+                                    page_orientation,
+                                ));
+                            } else if let Some(renderer) = &loaded.renderer
+                                && let Ok(r) = renderer.render_page_fit(p, target_edge)
+                            {
+                                laid_out.push(apply_page_layout_to_rgba(
+                                    &r,
+                                    page_size,
+                                    page_orientation,
+                                ));
+                            }
                         }
-                    }
-                    let (sw, sh) = laid_out
-                        .first()
-                        .map_or((before.width, before.height), |p| (p.width, p.height));
-                    apply_nup_to_rgba(&laid_out, pages_per_sheet, sw, sh)
+                        let (sw, sh) = laid_out
+                            .first()
+                            .map_or((before.width, before.height), |p| (p.width, p.height));
+                        apply_nup_to_rgba(&laid_out, pages_per_sheet, sw, sh)
+                    };
+                    apply_color_mode_to_rgba(&mut out.rgba, color_mode);
+                    apply_ink_reduction_to_rgba(&mut out.rgba, ink_percent);
+                    out
                 };
-                apply_color_mode_to_rgba(&mut after.rgba, color_mode);
-                apply_ink_reduction_to_rgba(&mut after.rgba, ink_percent);
+
+                let before_payload = if last_sent_before == Some((doc_id, page_num)) {
+                    None
+                } else {
+                    last_sent_before = Some((doc_id, page_num));
+                    Some(before)
+                };
+
                 emit(WorkerEvent::PreviewReady {
                     doc_id,
                     page_num,
-                    before,
+                    before: before_payload,
                     after,
                 });
             }
@@ -401,4 +455,41 @@ fn print_pdf_file(path: &std::path::Path) -> Result<String, String> {
             Err("lp exited with an error".to_owned())
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_exact_preview_sheet(
+    doc: &PdfDocument,
+    sheet_pages: &[u32],
+    page_size: PageSizePreset,
+    page_orientation: PageOrientation,
+    pages_per_sheet: PagesPerSheet,
+    color_mode: ColorMode,
+    ink_percent: u8,
+    ink_target: InkTarget,
+) -> Option<RenderedPage> {
+    if sheet_pages.is_empty() {
+        return None;
+    }
+    let mut work_doc = doc.clone();
+    let config = OptimizationConfig {
+        page_order: Some(sheet_pages.to_vec()),
+        page_size,
+        page_orientation,
+        pages_per_sheet,
+        color_mode,
+        black_ink_reduction_percent: ink_percent,
+        ink_target,
+        print_safe_rasterize: false,
+        compression: CompressionPreset::None,
+        ..Default::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    OptimizationPipeline::standard()
+        .run(work_doc.inner_mut(), &config, &cancel, |_| {})
+        .ok()?;
+    let mut buf = Vec::new();
+    work_doc.inner_mut().save_to(&mut buf).ok()?;
+    let renderer = HayroRenderer::new(Arc::from(buf)).ok()?;
+    renderer.render_page_fit(1, 1400).ok()
 }

@@ -44,6 +44,18 @@ pub enum PreviewViewMode {
     Original,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewKey {
+    doc_id: u64,
+    page_num: u32,
+    page_size: PageSizePreset,
+    page_orientation: PageOrientation,
+    pages_per_sheet: PagesPerSheet,
+    color_mode: ColorMode,
+    ink_percent: u8,
+    ink_target: InkTarget,
+}
+
 /// Loaded Before/After preview textures.
 pub struct PreviewState {
     pub before_tex: TextureHandle,
@@ -73,6 +85,8 @@ pub struct PdfOptimizerApp {
     pub bw_dither: bool,
     pub black_ink_reduction_percent: u8,
     pub ink_target: InkTarget,
+    pub print_safe_rasterize: bool,
+    pub rasterize_dpi: u16,
     pub compression_choice: CompressionPresetChoice,
     pub custom_compression: CompressionOptions,
 
@@ -80,15 +94,7 @@ pub struct PdfOptimizerApp {
     pub preview_view_mode: PreviewViewMode,
     pub preview_zoom: f32,
     pub preview_state: Option<PreviewState>,
-    last_preview_key: Option<(
-        u64,
-        u32,
-        PageSizePreset,
-        PageOrientation,
-        PagesPerSheet,
-        ColorMode,
-        u8,
-    )>,
+    last_preview_key: Option<PreviewKey>,
     last_thumb_layout: (PageSizePreset, PageOrientation),
 
     optimize_cancel: Option<Arc<AtomicBool>>,
@@ -129,6 +135,8 @@ impl PdfOptimizerApp {
             bw_dither: false,
             black_ink_reduction_percent: 0,
             ink_target: InkTarget::All,
+            print_safe_rasterize: true,
+            rasterize_dpi: 200,
             compression_choice: CompressionPresetChoice::Starter,
             custom_compression: CompressionOptions::default(),
             active_preview_page: None,
@@ -314,15 +322,16 @@ impl PdfOptimizerApp {
             self.thumbnails.clear();
             self.requested_thumbs.clear();
         }
-        let key = (
+        let key = PreviewKey {
             doc_id,
             page_num,
-            self.page_size,
-            self.page_orientation,
-            self.pages_per_sheet,
-            self.color_mode,
-            self.black_ink_reduction_percent,
-        );
+            page_size: self.page_size,
+            page_orientation: self.page_orientation,
+            pages_per_sheet: self.pages_per_sheet,
+            color_mode: self.color_mode,
+            ink_percent: self.black_ink_reduction_percent,
+            ink_target: self.ink_target,
+        };
         if self.last_preview_key != Some(key) {
             self.last_preview_key = Some(key);
             let n = self.pages_per_sheet.count();
@@ -348,6 +357,7 @@ impl PdfOptimizerApp {
                 pages_per_sheet: self.pages_per_sheet,
                 color_mode: self.color_mode,
                 ink_percent: self.black_ink_reduction_percent,
+                ink_target: self.ink_target,
             });
         }
     }
@@ -472,6 +482,8 @@ impl PdfOptimizerApp {
             color_mode: self.color_mode,
             black_ink_reduction_percent: self.black_ink_reduction_percent,
             ink_target: self.ink_target,
+            print_safe_rasterize: self.print_safe_rasterize,
+            rasterize_dpi: self.rasterize_dpi,
             compression: self.compression_choice.into_preset(self.custom_compression),
         }
     }
@@ -518,16 +530,22 @@ impl PdfOptimizerApp {
                     after,
                 } => {
                     if self.active_doc_id == Some(doc_id) {
-                        let before_tex = upload_texture(
-                            ctx,
-                            &format!("prev_before_{doc_id}_{page_num}"),
-                            before,
-                        );
                         let after_tex = upload_texture(
                             ctx,
                             &format!("prev_after_{doc_id}_{page_num}"),
                             after,
                         );
+                        let before_tex = match before {
+                            Some(b) => upload_texture(
+                                ctx,
+                                &format!("prev_before_{doc_id}_{page_num}"),
+                                b,
+                            ),
+                            None => self
+                                .preview_state
+                                .as_ref()
+                                .map_or_else(|| after_tex.clone(), |p| p.before_tex.clone()),
+                        };
                         self.preview_state = Some(PreviewState {
                             before_tex,
                             after_tex,
