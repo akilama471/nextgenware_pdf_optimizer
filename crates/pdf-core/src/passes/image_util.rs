@@ -1,11 +1,12 @@
 //! Shared utilities for decoding, transforming, and re-encoding PDF image XObjects.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use image::{DynamicImage, GrayImage, ImageFormat, Luma, RgbImage};
-use lopdf::{Object, Stream};
+use lopdf::{Object, ObjectId, Stream};
 
 /// Decoded PDF image XObject ready for pixel-level processing.
 pub(crate) struct DecodedPdfImage {
@@ -13,12 +14,56 @@ pub(crate) struct DecodedPdfImage {
     pub was_jpeg: bool,
 }
 
+/// Resolves the number of color channels (`1` = Gray, `3` = RGB, `4` = CMYK)
+/// from a PDF `/ColorSpace` entry (including `/ICCBased` references).
+fn resolve_color_channels(
+    cs_obj: &Object,
+    objects: &BTreeMap<ObjectId, Object>,
+) -> Option<usize> {
+    let resolved = match cs_obj {
+        Object::Reference(id) => objects.get(id)?,
+        other => other,
+    };
+
+    match resolved {
+        Object::Name(name) => match name.as_slice() {
+            b"DeviceGray" | b"CalGray" => Some(1),
+            b"DeviceRGB" | b"CalRGB" => Some(3),
+            b"DeviceCMYK" => Some(4),
+            _ => None,
+        },
+        Object::Array(arr) if !arr.is_empty() => {
+            let tag = arr[0].as_name().ok()?;
+            match tag {
+                b"ICCBased" => {
+                    let profile_id = arr.get(1)?.as_reference().ok()?;
+                    let profile_stream = objects.get(&profile_id)?.as_stream().ok()?;
+                    let n = profile_stream.dict.get(b"N").ok()?.as_i64().ok()?;
+                    match n {
+                        1 => Some(1),
+                        3 => Some(3),
+                        4 => Some(4),
+                        _ => None,
+                    }
+                }
+                b"CalGray" => Some(1),
+                b"CalRGB" => Some(3),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Attempts to decode a PDF `/Subtype /Image` stream into a [`DynamicImage`].
 ///
 /// Returns `None` for unsupported filters (e.g., JBIG2, JPEG2000, CCITT) or
 /// non-standard color spaces (e.g., Indexed, Separation, Lab), leaving them
 /// untouched rather than corrupting them.
-pub(crate) fn decode_pdf_image(stream: &Stream) -> Option<DecodedPdfImage> {
+pub(crate) fn decode_pdf_image(
+    stream: &Stream,
+    objects: &BTreeMap<ObjectId, Object>,
+) -> Option<DecodedPdfImage> {
     let width = stream.dict.get(b"Width").ok()?.as_i64().ok()? as u32;
     let height = stream.dict.get(b"Height").ok()?.as_i64().ok()? as u32;
     if width == 0 || height == 0 {
@@ -43,16 +88,10 @@ pub(crate) fn decode_pdf_image(stream: &Stream) -> Option<DecodedPdfImage> {
         });
     }
 
-    // Only handle uncompressed or FlateDecode raw pixel buffers here
-    let raw_pixels = match filter {
+    // Handle uncompressed or FlateDecode (including predictors via lopdf)
+    let mut raw_pixels = match filter {
         None => stream.content.clone(),
-        Some(b"FlateDecode") => {
-            // Skip streams with Predictor (TIFF/PNG predictors) for safety
-            if stream.dict.has(b"DecodeParms") {
-                return None;
-            }
-            stream.decompressed_content().ok()?
-        }
+        Some(b"FlateDecode") => stream.decompressed_content().ok()?,
         _ => return None,
     };
 
@@ -66,38 +105,62 @@ pub(crate) fn decode_pdf_image(stream: &Stream) -> Option<DecodedPdfImage> {
         return None;
     }
 
-    let cs = stream
-        .dict
-        .get(b"ColorSpace")
-        .ok()
-        .and_then(|o| o.as_name().ok())?;
+    let cs_obj = stream.dict.get(b"ColorSpace").ok()?;
+    let channels = resolve_color_channels(cs_obj, objects)?;
 
-    let expected_len = |channels: usize| -> Option<usize> {
-        (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(channels)
-    };
+    let need = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(channels)?;
+    if raw_pixels.len() < need {
+        return None;
+    }
 
-    match cs {
-        b"DeviceRGB" => {
-            let need = expected_len(3)?;
-            if raw_pixels.len() < need {
-                return None;
+    // Respect inverted /Decode [1 0 ...] arrays if present
+    if let Ok(Object::Array(decode_arr)) = stream.dict.get(b"Decode")
+        && decode_arr.len() >= 2
+    {
+        let first = decode_arr[0]
+            .as_float()
+            .or_else(|_| decode_arr[0].as_i64().map(|v| v as f32))
+            .unwrap_or(0.0);
+        if first > 0.5 {
+            for b in &mut raw_pixels[..need] {
+                *b = 255 - *b;
             }
+        }
+    }
+
+    match channels {
+        3 => {
             let buf = RgbImage::from_raw(width, height, raw_pixels[..need].to_vec())?;
             Some(DecodedPdfImage {
                 image: DynamicImage::ImageRgb8(buf),
                 was_jpeg: false,
             })
         }
-        b"DeviceGray" => {
-            let need = expected_len(1)?;
-            if raw_pixels.len() < need {
-                return None;
-            }
+        1 => {
             let buf = GrayImage::from_raw(width, height, raw_pixels[..need].to_vec())?;
             Some(DecodedPdfImage {
                 image: DynamicImage::ImageLuma8(buf),
+                was_jpeg: false,
+            })
+        }
+        4 => {
+            // Convert DeviceCMYK (0..255) to Rgb8
+            let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+            for cmyk in raw_pixels[..need].as_chunks::<4>().0 {
+                let c = f32::from(cmyk[0]) / 255.0;
+                let m = f32::from(cmyk[1]) / 255.0;
+                let y = f32::from(cmyk[2]) / 255.0;
+                let k = f32::from(cmyk[3]) / 255.0;
+                let r = ((1.0 - c) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8;
+                let g = ((1.0 - m) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8;
+                let b = ((1.0 - y) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8;
+                rgb.extend_from_slice(&[r, g, b]);
+            }
+            let buf = RgbImage::from_raw(width, height, rgb)?;
+            Some(DecodedPdfImage {
+                image: DynamicImage::ImageRgb8(buf),
                 was_jpeg: false,
             })
         }
@@ -152,10 +215,34 @@ pub(crate) fn encode_pdf_image(
     stream.dict.set("Width", Object::Integer(i64::from(width)));
     stream.dict.set("Height", Object::Integer(i64::from(height)));
     stream.dict.set("BitsPerComponent", Object::Integer(8));
-    stream.dict.set("ColorSpace", Object::Name(color_space));
+    stream.dict.set("ColorSpace", Object::Name(color_space.clone()));
     stream.dict.set("Filter", Object::Name(filter_name));
     stream.dict.remove(b"DecodeParms");
     stream.dict.remove(b"Decode");
+
+    // If converting an RGB image with a 6-element color-key /Mask to DeviceGray,
+    // convert the /Mask array to 2 grayscale bounds so viewers don't reject it.
+    if color_space.as_slice() == b"DeviceGray"
+        && let Ok(Object::Array(mask)) = stream.dict.get(b"Mask")
+        && mask.len() == 6
+        && let (Ok(r0), Ok(r1), Ok(g0), Ok(g1), Ok(b0), Ok(b1)) = (
+            mask[0].as_i64(),
+            mask[1].as_i64(),
+            mask[2].as_i64(),
+            mask[3].as_i64(),
+            mask[4].as_i64(),
+            mask[5].as_i64(),
+        )
+    {
+        let l0 = ((0.299 * r0 as f64 + 0.587 * g0 as f64 + 0.114 * b0 as f64).round() as i64)
+            .clamp(0, 255);
+        let l1 = ((0.299 * r1 as f64 + 0.587 * g1 as f64 + 0.114 * b1 as f64).round() as i64)
+            .clamp(0, 255);
+        stream.dict.set(
+            "Mask",
+            Object::Array(vec![Object::Integer(l0), Object::Integer(l1)]),
+        );
+    }
     Some(())
 }
 

@@ -60,8 +60,12 @@ impl OptimizationPass for CompressionPass {
 
             for (idx, obj_id) in image_ids.into_iter().enumerate() {
                 ctx.check_cancelled()?;
-                if let Ok(stream) = doc.get_object_mut(obj_id).and_then(Object::as_stream_mut)
-                    && let Some(decoded) = decode_pdf_image(stream)
+                if let Some(decoded) = doc
+                    .get_object(obj_id)
+                    .ok()
+                    .and_then(|o| o.as_stream().ok())
+                    .and_then(|s| decode_pdf_image(s, &doc.objects))
+                    && let Ok(stream) = doc.get_object_mut(obj_id).and_then(Object::as_stream_mut)
                 {
                     let mut img = decoded.image;
                     let mut resized = false;

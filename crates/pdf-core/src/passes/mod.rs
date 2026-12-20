@@ -7,6 +7,7 @@ pub mod ink_saver;
 pub mod nup;
 pub mod page_layout;
 pub mod page_ops;
+pub mod rasterize;
 
 pub use color_mode::ColorTransformPass;
 pub use compress::CompressionPass;
@@ -14,6 +15,9 @@ pub use ink_saver::InkReductionPass;
 pub use nup::NUpPass;
 pub use page_layout::PageLayoutPass;
 pub use page_ops::PageSelectionPass;
+pub use rasterize::CompositedRenderPass;
+
+use std::collections::HashSet;
 
 use lopdf::content::{Content, Operation};
 use lopdf::{Document, Object, ObjectId};
@@ -102,10 +106,27 @@ pub(crate) fn rewrite_content_streams(
     Ok(modified_count)
 }
 
-/// Collects all unique `ObjectId`s of `/Subtype /Image` XObjects referenced by pages.
+/// Collects all unique `ObjectId`s of `/Subtype /Image` XObjects, excluding
+/// stencil masks (`/ImageMask true`) and soft/hard mask streams (`/SMask`, `/Mask`)
+/// so transparency masks are never altered.
 pub(crate) fn collect_image_xobject_ids(doc: &Document) -> Vec<ObjectId> {
+    let mut mask_ids: HashSet<ObjectId> = HashSet::new();
+    for obj in doc.objects.values() {
+        if let Ok(stream) = obj.as_stream() {
+            if let Ok(Object::Reference(smask_id)) = stream.dict.get(b"SMask") {
+                mask_ids.insert(*smask_id);
+            }
+            if let Ok(Object::Reference(mask_id)) = stream.dict.get(b"Mask") {
+                mask_ids.insert(*mask_id);
+            }
+        }
+    }
+
     let mut ids = Vec::new();
     for (&obj_id, obj) in &doc.objects {
+        if mask_ids.contains(&obj_id) {
+            continue;
+        }
         if let Ok(stream) = obj.as_stream() {
             let is_image = stream
                 .dict
@@ -114,7 +135,6 @@ pub(crate) fn collect_image_xobject_ids(doc: &Document) -> Vec<ObjectId> {
                 .and_then(|o| o.as_name().ok())
                 == Some(b"Image");
             if is_image {
-                // Skip soft masks / stencil masks with ImageMask = true
                 let is_mask = stream
                     .dict
                     .get(b"ImageMask")
