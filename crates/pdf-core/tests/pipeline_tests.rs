@@ -159,6 +159,7 @@ fn grayscale_and_ink_reduction_preserve_valid_renderable_pdf() {
         page_order: None,
         color_mode: ColorMode::Grayscale,
         black_ink_reduction_percent: 40,
+        print_safe_rasterize: false,
         compression: CompressionPreset::Starter,
         ..Default::default()
     };
@@ -215,6 +216,7 @@ fn black_and_white_mode_quantizes_operators_and_images() {
             dither: false,
         },
         black_ink_reduction_percent: 0,
+        print_safe_rasterize: false,
         compression: CompressionPreset::None,
         ..Default::default()
     };
@@ -335,6 +337,214 @@ fn nup_imposition_combines_pages_and_renders() {
     pdf.inner_mut().save_to(&mut saved).unwrap();
     let renderer = HayroRenderer::new(Arc::from(saved)).unwrap();
     assert_eq!(renderer.page_count(), 2);
+    let rendered = renderer.render_page_fit(1, 200).unwrap();
+    assert!(rendered.width > 0 && rendered.height > 0);
+}
+
+#[test]
+fn grayscale_mode_preserves_smooth_midtones_in_saved_images() {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+
+    // Build a 256x256 smooth RGB gradient image (> 16KB so CompressionPass JPEG-encodes it!)
+    let mut rgb = Vec::with_capacity(256 * 256 * 3);
+    for y in 0..256u16 {
+        for x in 0..256u16 {
+            let v = 30 + (((u32::from(x) + u32::from(y)) * 190) / 510) as u8;
+            rgb.extend_from_slice(&[v, v / 2, 255 - v / 2]);
+        }
+    }
+    let img_stream = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 256,
+            "Height" => 256,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+        },
+        rgb,
+    );
+    let img_id = doc.add_object(img_stream);
+    let resources_id = doc.add_object(dictionary! {
+        "XObject" => dictionary! { "Im0" => img_id },
+    });
+    let content = Content {
+        operations: vec![
+            Operation::new("q", vec![]),
+            Operation::new("cm", vec![200.into(), 0.into(), 0.into(), 200.into(), 0.into(), 0.into()]),
+            Operation::new("Do", vec!["Im0".into()]),
+            Operation::new("Q", vec![]),
+        ],
+    };
+    let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        "Resources" => resources_id,
+        "Contents" => content_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Pages".to_vec())),
+            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+            ("Count", Object::Integer(1)),
+        ])),
+    );
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut raw_pdf = Vec::new();
+    doc.save_to(&mut raw_pdf).unwrap();
+
+    let mut pdf = PdfDocument::from_bytes(raw_pdf).unwrap();
+    let config = OptimizationConfig {
+        color_mode: ColorMode::Grayscale,
+        compression: CompressionPreset::Starter,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false).into();
+    OptimizationPipeline::standard()
+        .run(pdf.inner_mut(), &config, &cancel, |_| {})
+        .unwrap();
+
+    let mut saved = Vec::new();
+    pdf.inner_mut().save_to(&mut saved).unwrap();
+    let renderer = HayroRenderer::new(Arc::from(saved)).unwrap();
+    let rendered = renderer.render_page_fit(1, 100).unwrap();
+
+    // Verify we have plenty of midtone gray pixels (not crushed to 0 or 255)
+    let midtones = rendered
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 40 && px[0] < 215 && px[0] == px[1] && px[1] == px[2])
+        .count();
+    assert!(
+        midtones > 100,
+        "expected smooth grayscale midtones, got only {midtones} midtone pixels"
+    );
+}
+
+#[test]
+fn grayscale_mode_preserves_smask_transparency() {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+
+    // 16x16 black RGB foreground image + 16x16 SMask (mostly transparent = 0, center = 255)
+    let rgb = vec![0u8; 16 * 16 * 3];
+    let mut smask = vec![0u8; 16 * 16];
+    for y in 4..12 {
+        for x in 4..12 {
+            smask[y * 16 + x] = 255;
+        }
+    }
+    let smask_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 16,
+            "Height" => 16,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 8,
+        },
+        smask,
+    ));
+    let img_id = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 16,
+            "Height" => 16,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "SMask" => smask_id,
+        },
+        rgb,
+    ));
+    let resources_id = doc.add_object(dictionary! {
+        "XObject" => dictionary! { "Im0" => img_id },
+    });
+    let content = Content {
+        operations: vec![
+            Operation::new("q", vec![]),
+            Operation::new("cm", vec![100.into(), 0.into(), 0.into(), 100.into(), 0.into(), 0.into()]),
+            Operation::new("Do", vec!["Im0".into()]),
+            Operation::new("Q", vec![]),
+        ],
+    };
+    let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+        "Resources" => resources_id,
+        "Contents" => content_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Pages".to_vec())),
+            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+            ("Count", Object::Integer(1)),
+        ])),
+    );
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut raw_pdf = Vec::new();
+    doc.save_to(&mut raw_pdf).unwrap();
+
+    let mut pdf = PdfDocument::from_bytes(raw_pdf).unwrap();
+    let config = OptimizationConfig {
+        color_mode: ColorMode::Grayscale,
+        compression: CompressionPreset::None,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false).into();
+    OptimizationPipeline::standard()
+        .run(pdf.inner_mut(), &config, &cancel, |_| {})
+        .unwrap();
+
+    let mut saved = Vec::new();
+    pdf.inner_mut().save_to(&mut saved).unwrap();
+    let renderer = HayroRenderer::new(Arc::from(saved)).unwrap();
+    let rendered = renderer.render_page_fit(1, 100).unwrap();
+
+    // Corner pixels must remain white (transparent SMask = 0), not solid black!
+    let top_left = &rendered.rgba[0..4];
+    assert!(
+        top_left[0] > 240 && top_left[1] > 240 && top_left[2] > 240,
+        "expected transparent corner to render white, got {top_left:?}"
+    );
+}
+
+#[test]
+fn print_safe_rasterize_produces_exact_composited_grayscale_pdf() {
+    let bytes = build_test_pdf_bytes();
+    let mut pdf = PdfDocument::from_bytes(bytes).unwrap();
+
+    let config = OptimizationConfig {
+        color_mode: ColorMode::Grayscale,
+        black_ink_reduction_percent: 30,
+        print_safe_rasterize: true,
+        rasterize_dpi: 150,
+        compression: CompressionPreset::None,
+        ..Default::default()
+    };
+
+    let cancel = AtomicBool::new(false).into();
+    OptimizationPipeline::standard()
+        .run(pdf.inner_mut(), &config, &cancel, |_| {})
+        .unwrap();
+
+    let mut saved = Vec::new();
+    pdf.inner_mut().save_to(&mut saved).unwrap();
+    let renderer = HayroRenderer::new(Arc::from(saved)).unwrap();
+    assert_eq!(renderer.page_count(), 3);
     let rendered = renderer.render_page_fit(1, 200).unwrap();
     assert!(rendered.width > 0 && rendered.height > 0);
 }

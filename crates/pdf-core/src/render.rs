@@ -65,7 +65,38 @@ impl HayroRenderer {
         let (pw, ph) = page.render_dimensions();
         let longest = pw.max(ph).max(1.0);
         let scale = (max_edge_px as f32 / longest).clamp(0.05, 6.0);
+        self.render_page_scaled(page, scale)
+    }
 
+    /// Renders a 1-based page number at the requested `dpi` (e.g. `150` or `200`),
+    /// clamped to a safe maximum pixel edge to keep RAM usage bounded.
+    ///
+    /// # Errors
+    /// Returns [`PdfError::Render`] if `page_num` is out of range.
+    pub fn render_page_at_dpi(&self, page_num: u32, dpi: u16) -> Result<RenderedPage, PdfError> {
+        let idx = page_num
+            .checked_sub(1)
+            .ok_or_else(|| PdfError::Render("page numbers are 1-based".to_owned()))?
+            as usize;
+        let page = self
+            .pdf
+            .pages()
+            .get(idx)
+            .ok_or_else(|| PdfError::Render(format!("page {page_num} out of bounds")))?;
+
+        let (pw, ph) = page.render_dimensions();
+        let longest = pw.max(ph).max(1.0);
+        let raw_scale = f32::from(dpi.clamp(72, 300)) / 72.0;
+        let max_scale = 3200.0 / longest;
+        let scale = raw_scale.min(max_scale).clamp(0.1, 6.0);
+        self.render_page_scaled(page, scale)
+    }
+
+    fn render_page_scaled(
+        &self,
+        page: &hayro::hayro_syntax::page::Page<'_>,
+        scale: f32,
+    ) -> Result<RenderedPage, PdfError> {
         let cache = RenderCache::new();
         let render_settings = RenderSettings::default();
         let pixmap_settings = PixmapSettings {

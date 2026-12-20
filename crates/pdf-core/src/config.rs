@@ -184,6 +184,11 @@ pub struct OptimizationConfig {
     pub black_ink_reduction_percent: u8,
     /// Which elements black ink reduction targets.
     pub ink_target: InkTarget,
+    /// Render pages through the composited raster pipeline (like a browser print
+    /// driver) before saving when Color Mode or Ink Saver is active.
+    pub print_safe_rasterize: bool,
+    /// Target DPI for `print_safe_rasterize` (default `200`).
+    pub rasterize_dpi: u16,
     /// Compression preset.
     pub compression: CompressionPreset,
 }
@@ -198,6 +203,8 @@ impl Default for OptimizationConfig {
             color_mode: ColorMode::Original,
             black_ink_reduction_percent: 0,
             ink_target: InkTarget::All,
+            print_safe_rasterize: true,
+            rasterize_dpi: 200,
             compression: CompressionPreset::Starter,
         }
     }

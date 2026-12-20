@@ -7,6 +7,7 @@ use crate::config::{InkTarget, OptimizationConfig};
 use crate::error::PdfError;
 use crate::passes::image_util::{decode_pdf_image, encode_pdf_image};
 use crate::passes::{collect_image_xobject_ids, obj_to_f64, rewrite_content_streams};
+use crate::passes::rasterize::is_composited_active;
 use crate::pipeline::{OptimizationPass, PassStats, PipelineContext};
 
 /// Reduces black and dark ink density by a configurable percentage (`0..=70`),
@@ -20,7 +21,7 @@ impl OptimizationPass for InkReductionPass {
     }
 
     fn is_enabled(&self, config: &OptimizationConfig) -> bool {
-        config.black_ink_reduction_percent > 0
+        config.black_ink_reduction_percent > 0 && !is_composited_active(config)
     }
 
     fn apply(
@@ -46,10 +47,15 @@ impl OptimizationPass for InkReductionPass {
 
         for obj_id in image_ids {
             ctx.check_cancelled()?;
-            let Ok(stream) = doc.get_object_mut(obj_id).and_then(Object::as_stream_mut) else {
+            let Some(mut decoded) = doc
+                .get_object(obj_id)
+                .ok()
+                .and_then(|o| o.as_stream().ok())
+                .and_then(|s| decode_pdf_image(s, &doc.objects))
+            else {
                 continue;
             };
-            let Some(mut decoded) = decode_pdf_image(stream) else {
+            let Ok(stream) = doc.get_object_mut(obj_id).and_then(Object::as_stream_mut) else {
                 continue;
             };
 

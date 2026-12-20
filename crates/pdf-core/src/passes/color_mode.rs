@@ -7,6 +7,7 @@ use crate::config::{ColorMode, OptimizationConfig};
 use crate::error::PdfError;
 use crate::passes::image_util::{decode_pdf_image, encode_pdf_image, floyd_steinberg_bw};
 use crate::passes::{collect_image_xobject_ids, obj_to_f64, rewrite_content_streams};
+use crate::passes::rasterize::is_composited_active;
 use crate::pipeline::{OptimizationPass, PassStats, PipelineContext};
 
 /// Converts vector color operators and embedded raster images to Grayscale or
@@ -19,7 +20,7 @@ impl OptimizationPass for ColorTransformPass {
     }
 
     fn is_enabled(&self, config: &OptimizationConfig) -> bool {
-        !matches!(config.color_mode, ColorMode::Original)
+        !matches!(config.color_mode, ColorMode::Original) && !is_composited_active(config)
     }
 
     fn apply(
@@ -42,10 +43,15 @@ impl OptimizationPass for ColorTransformPass {
 
         for obj_id in image_ids {
             ctx.check_cancelled()?;
-            let Ok(stream) = doc.get_object_mut(obj_id).and_then(Object::as_stream_mut) else {
+            let Some(decoded) = doc
+                .get_object(obj_id)
+                .ok()
+                .and_then(|o| o.as_stream().ok())
+                .and_then(|s| decode_pdf_image(s, &doc.objects))
+            else {
                 continue;
             };
-            let Some(decoded) = decode_pdf_image(stream) else {
+            let Ok(stream) = doc.get_object_mut(obj_id).and_then(Object::as_stream_mut) else {
                 continue;
             };
 
@@ -64,6 +70,14 @@ impl OptimizationPass for ColorTransformPass {
             let use_jpeg = decoded.was_jpeg && matches!(mode, ColorMode::Grayscale);
             if encode_pdf_image(stream, &out_img, use_jpeg, 85).is_some() {
                 images_modified += 1;
+                // If the image has an /SMask, remove any RGB /Matte array on the mask
+                // because the parent image is now 1-channel DeviceGray.
+                if let Ok(Object::Reference(smask_id)) = stream.dict.get(b"SMask").cloned()
+                    && let Ok(smask_stream) =
+                        doc.get_object_mut(smask_id).and_then(Object::as_stream_mut)
+                {
+                    smask_stream.dict.remove(b"Matte");
+                }
             }
         }
 
@@ -82,7 +96,7 @@ impl OptimizationPass for ColorTransformPass {
 /// Converts RGB/CMYK/Gray PDF color operators to DeviceGray (`g` / `G`).
 fn transform_color_operator(op: &mut lopdf::content::Operation, mode: ColorMode) -> bool {
     let gray_val = match op.operator.as_str() {
-        "rg" | "RG" if op.operands.len() == 3 => {
+        "rg" | "RG" | "sc" | "SC" | "scn" | "SCN" if op.operands.len() == 3 => {
             let Some(r) = obj_to_f64(&op.operands[0]) else {
                 return false;
             };
@@ -94,7 +108,7 @@ fn transform_color_operator(op: &mut lopdf::content::Operation, mode: ColorMode)
             };
             (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0)
         }
-        "k" | "K" if op.operands.len() == 4 => {
+        "k" | "K" | "sc" | "SC" | "scn" | "SCN" if op.operands.len() == 4 => {
             let Some(c) = obj_to_f64(&op.operands[0]) else {
                 return false;
             };
@@ -112,7 +126,7 @@ fn transform_color_operator(op: &mut lopdf::content::Operation, mode: ColorMode)
             let b = (1.0 - y) * (1.0 - k);
             (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0)
         }
-        "g" | "G" if op.operands.len() == 1 => {
+        "g" | "G" | "sc" | "SC" | "scn" | "SCN" if op.operands.len() == 1 => {
             let Some(v) = obj_to_f64(&op.operands[0]) else {
                 return false;
             };
